@@ -415,26 +415,31 @@ enum TargetProbe {
         return e
     }()
 
-    /// Pids we've already asked to expose their full AX tree (touched on `queue` only).
-    private static var prepared = Set<pid_t>()
+    /// The accessibility switch each pid needs (nil = none), cached (touched on `queue` only).
+    private static var switches: [pid_t: String?] = [:]
 
     /// nil = not a place to autoscroll (pass the click through).
     static func probe(at p: CGPoint) -> ScrollAxes? {
         guard let element = element(at: p) else { return nil }
         var pid: pid_t = 0
         AXUIElementGetPid(element, &pid)
-        if prepare(pid: pid) {
-            // A Chromium/Electron app was just asked for its full tree; the first answer is often too shallow.
-            if let first = classify(element) { return first }
+        guard prepare(pid: pid) else { return classify(element) }
+        // Chromium/Electron app. Its tree may only now be (re)building: Chrome switches accessibility
+        // back off by itself after a while without use. While it is, the hit test lands on the bare
+        // web area, which would autoscroll over a link: wait a moment and look again.
+        var current = element
+        for attempt in 0..<3 {
+            if string(current, kAXRoleAttribute) != "AXWebArea" || attempt == 2 { break }
             usleep(80_000)
-            return self.element(at: p).flatMap(classify)
+            guard let again = self.element(at: p) else { return nil }
+            current = again
         }
-        return classify(element)
+        return classify(current)
     }
 
     static func prepareInBackground(_ app: NSRunningApplication) {
         let pid = app.processIdentifier
-        queue.async { _ = prepare(pid: pid) }
+        queue.async { prepare(pid: pid) }
     }
 
     private static func element(at p: CGPoint) -> AXUIElement? {
@@ -500,15 +505,21 @@ enum TargetProbe {
         return sawList || inCatalystContent ? both : nil
     }
 
-    /// Chromium and Electron apps only build their AX tree when asked. Returns true if we just asked.
+    /// Chromium and Electron apps only build their AX tree when asked, and Chrome stops again after a
+    /// while without use, so the switch is set before every probe. Returns true if the app has one.
+    @discardableResult
     private static func prepare(pid: pid_t) -> Bool {
-        guard pid > 0, !prepared.contains(pid) else { return false }
-        prepared.insert(pid)
-        guard let app = NSRunningApplication(processIdentifier: pid),
-              let attribute = accessibilitySwitch(for: app) else { return false }
+        guard pid > 0 else { return false }
+        let attribute: String?
+        if let cached = switches[pid] {
+            attribute = cached
+        } else {
+            attribute = NSRunningApplication(processIdentifier: pid).flatMap(accessibilitySwitch)
+            switches[pid] = attribute
+        }
+        guard let attribute = attribute else { return false }
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetAttributeValue(appElement, attribute as CFString, kCFBooleanTrue)
-        DebugLog.write("set \(attribute) on \(app.bundleIdentifier ?? "pid \(pid)")")
         return true
     }
 
