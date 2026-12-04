@@ -415,8 +415,8 @@ enum TargetProbe {
         return e
     }()
 
-    /// The accessibility switch each pid needs (nil = none), cached (touched on `queue` only).
-    private static var switches: [pid_t: String?] = [:]
+    /// The accessibility switches each pid needs (empty = none), cached (touched on `queue` only).
+    private static var switches: [pid_t: [String]] = [:]
 
     /// nil = not a place to autoscroll (pass the click through).
     static func probe(at p: CGPoint) -> ScrollAxes? {
@@ -430,9 +430,16 @@ enum TargetProbe {
         var current = element
         for attempt in 0..<3 {
             if string(current, kAXRoleAttribute) != "AXWebArea" || attempt == 2 { break }
+            DebugLog.write("probe: bare web area at \(p), retrying")
             usleep(80_000)
             guard let again = self.element(at: p) else { return nil }
             current = again
+        }
+        // Still a web area with nothing in it: the page's tree isn't there, so we can't see links.
+        // Pass the click through rather than autoscroll over what may be a link.
+        if string(current, kAXRoleAttribute) == "AXWebArea", childCount(current) == 0 {
+            DebugLog.write("probe: web area at \(p) is empty, passing the click through")
+            return nil
         }
         return classify(current)
     }
@@ -510,16 +517,19 @@ enum TargetProbe {
     @discardableResult
     private static func prepare(pid: pid_t) -> Bool {
         guard pid > 0 else { return false }
-        let attribute: String?
+        let attributes: [String]
         if let cached = switches[pid] {
-            attribute = cached
+            attributes = cached
         } else {
-            attribute = NSRunningApplication(processIdentifier: pid).flatMap(accessibilitySwitch)
-            switches[pid] = attribute
+            attributes = NSRunningApplication(processIdentifier: pid).map(accessibilitySwitches) ?? []
+            switches[pid] = attributes
         }
-        guard let attribute = attribute else { return false }
+        guard !attributes.isEmpty else { return false }
         let appElement = AXUIElementCreateApplication(pid)
-        AXUIElementSetAttributeValue(appElement, attribute as CFString, kCFBooleanTrue)
+        for attribute in attributes {
+            let err = AXUIElementSetAttributeValue(appElement, attribute as CFString, kCFBooleanTrue)
+            DebugLog.write("set \(attribute) on pid \(pid): AX result \(err.rawValue)")
+        }
         return true
     }
 
@@ -527,17 +537,21 @@ enum TargetProbe {
         "company.thebrowser.Browser", "com.vivaldi.Vivaldi", "com.operasoftware.Opera", "org.chromium.Chromium",
     ]
 
-    private static func accessibilitySwitch(for app: NSRunningApplication) -> String? {
-        guard let url = app.bundleURL else { return nil }
+    /// Electron: AXManualAccessibility. Chrome and other Chromium browsers: newer versions no longer
+    /// build the web page tree for AXEnhancedUserInterface alone, but do for AXManualAccessibility, so set both.
+    private static func accessibilitySwitches(for app: NSRunningApplication) -> [String] {
+        guard let url = app.bundleURL else { return [] }
         let frameworks = (try? FileManager.default.contentsOfDirectory(
             atPath: url.appendingPathComponent("Contents/Frameworks").path)) ?? []
-        if frameworks.contains("Electron Framework.framework") { return "AXManualAccessibility" }
+        if frameworks.contains("Electron Framework.framework") { return ["AXManualAccessibility"] }
         let chromium = frameworks.contains { name in
             name.hasSuffix("Framework.framework") &&
                 ["Chrome", "Chromium", "Edge", "Brave", "Vivaldi", "Opera"].contains { name.contains($0) }
         }
-        if chromium || chromiumBundleIDs.contains(app.bundleIdentifier ?? "") { return "AXEnhancedUserInterface" }
-        return nil
+        if chromium || chromiumBundleIDs.contains(app.bundleIdentifier ?? "") {
+            return ["AXManualAccessibility", "AXEnhancedUserInterface"]
+        }
+        return []
     }
 
     private static func string(_ el: AXUIElement, _ attribute: String) -> String? {
@@ -549,6 +563,11 @@ enum TargetProbe {
     private static func has(_ el: AXUIElement, _ attribute: String) -> Bool {
         var value: CFTypeRef?
         return AXUIElementCopyAttributeValue(el, attribute as CFString, &value) == .success && value != nil
+    }
+
+    private static func childCount(_ el: AXUIElement) -> Int {
+        var count: CFIndex = 0
+        return AXUIElementGetAttributeValueCount(el, kAXChildrenAttribute as CFString, &count) == .success ? count : 0
     }
 
     private static func parent(_ el: AXUIElement) -> AXUIElement? {
